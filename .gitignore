@@ -1,0 +1,11 @@
+.DS_Store
+*.log
+*.tmp
+dist/
+releases/
+data/
+launcher/
+v*/
+.env
+*.key
+*.pem
