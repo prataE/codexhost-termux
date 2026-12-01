@@ -1,185 +1,168 @@
 #!/usr/bin/env sh
 set -eu
+umask 077
 
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-TERMUX_PREFIX="${TERMUX_PREFIX:-${PREFIX:-/data/data/com.termux/files/usr}}"
-CODEXHOST_BASE="${CODEXHOST_BASE:-$HOME/.codexhost-termux}"
-CODEXHOST_REPO="${CODEXHOST_REPO:-BytePioneer-AI/codex-host}"
-CODEXHOST_VERSION="${CODEXHOST_VERSION:-latest}"
-CODEXHOST_HOST="${CODEXHOST_HOST:-127.0.0.1}"
-CODEXHOST_PORT="${CODEXHOST_PORT:-4497}"
+PREFIX_FIXED=/data/data/com.termux/files/usr
+REPO=prataE/codexhost-termux
+BASE_INPUT=${CODEXHOST_BASE:-${HOME:?HOME is not set}/.codexhost-termux}
+VERSION=${CODEXHOST_VERSION:-latest}
+HOST=${CODEXHOST_HOST:-127.0.0.1}
+PORT=${CODEXHOST_PORT:-4497}
 
-GLIBC_LOADER="$TERMUX_PREFIX/glibc/lib/ld-linux-aarch64.so.1"
-NODE_BIN="$TERMUX_PREFIX/bin/node"
-GRUN_BIN="$TERMUX_PREFIX/bin/grun"
+fail() { echo "Error: $*" >&2; exit 1; }
 
-require_cmd() {
-  if ! command -v "$1" >/dev/null 2>&1; then
-    echo "Error: missing required command '$1'. Install it in Termux first." >&2
-    exit 1
+[ "${PREFIX:-}" = "$PREFIX_FIXED" ] || fail "standard Termux PREFIX required: $PREFIX_FIXED"
+[ -x "$PREFIX_FIXED/glibc/lib/ld-linux-aarch64.so.1" ] || fail "install Termux glibc before running the installer"
+case "$PORT" in ''|*[!0-9]*) fail "CODEXHOST_PORT must be 1..65535" ;; esac
+[ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ] || fail "CODEXHOST_PORT must be 1..65535"
+case "$HOST" in ''|*[!A-Za-z0-9.:%_-]*) fail "CODEXHOST_HOST contains unsupported characters" ;; esac
+for cmd in awk curl dirname find grep mktemp mv node sed sha256sum tar tr; do
+  command -v "$cmd" >/dev/null 2>&1 || fail "missing required command: $cmd"; done
+[ "$VERSION" = latest ] ||
+  printf '%s\n' "$VERSION" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' ||
+  fail "CODEXHOST_VERSION must be latest or a stable vX.Y.Z tag"
+
+[ -e "$BASE_INPUT" ] && [ ! -d "$BASE_INPUT" ] && fail "base is not a directory: $BASE_INPUT"
+mkdir -p "$BASE_INPUT"
+BASE=$(CDPATH= cd "$BASE_INPUT" && pwd -P)
+MARKER=$BASE/.codexhost-termux-release
+
+if [ -e "$BASE/launcher" ] || [ -L "$BASE/launcher" ]; then
+  if [ -f "$MARKER" ]; then
+    echo "[install] Existing launcher found. Use CodexHost's built-in update channel."
+  else
+    echo "[install] Legacy launcher found. Stop it, keep data/, copy custom wrappers to $BASE/device-runtime/, then move the legacy layout away and rerun." >&2
   fi
-}
-
-require_cmd curl
-require_cmd tar
-require_cmd patchelf
-
-if [ ! -x "$GLIBC_LOADER" ]; then
-  echo "Error: glibc loader not found at $GLIBC_LOADER" >&2
-  echo "Run: pkg install -y glibc-repo && pkg install -y glibc-runner" >&2
   exit 1
 fi
 
-if [ ! -x "$GRUN_BIN" ]; then
-  echo "Error: grun not found at $GRUN_BIN (install glibc-runner)" >&2
-  exit 1
-fi
+[ -e "$BASE/data" ] && [ ! -d "$BASE/data" ] && fail "$BASE/data is not a directory"
+for helper in run-cli.sh start.sh status.sh stop.sh; do
+  [ ! -e "$BASE/$helper" ] && [ ! -L "$BASE/$helper" ] ||
+    fail "refusing to overwrite existing helper: $BASE/$helper"; done
 
-if [ ! -x "$NODE_BIN" ]; then
-  echo "Error: node not found at $NODE_BIN (install nodejs)" >&2
-  exit 1
-fi
-
-if [ "$CODEXHOST_VERSION" = "latest" ]; then
-  echo "[install] Resolving latest release tag from $CODEXHOST_REPO ..."
-  TAG=$(curl -fsSL "https://api.github.com/repos/$CODEXHOST_REPO/releases/latest" \
-    | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
-    | head -n 1)
-  if [ -z "$TAG" ]; then
-    echo "Error: failed to resolve latest tag from GitHub API" >&2
-    exit 1
-  fi
-else
-  case "$CODEXHOST_VERSION" in
-    v*) TAG="$CODEXHOST_VERSION" ;;
-    *)  TAG="v$CODEXHOST_VERSION" ;;
-  esac
-fi
-
-VER="${TAG#v}"
-ASSET="codexhost-${VER}-linux-arm64.tar.gz"
-DOWNLOAD_URL="https://github.com/$CODEXHOST_REPO/releases/download/${TAG}/${ASSET}"
-RELEASE_DIR="$CODEXHOST_BASE/${TAG}-termux"
-TMP_DIR="$CODEXHOST_BASE/.tmp-install-$$"
-
+LOCK=$BASE/.codexhost-termux.lock
+mkdir "$LOCK" 2>/dev/null || fail "another install is running or the lock exists: $LOCK"
+TMP=
 cleanup() {
-  rm -rf "$TMP_DIR"
+  [ -z "$TMP" ] || rm -rf "$TMP"
+  rmdir "$LOCK" 2>/dev/null || :
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
 
-mkdir -p "$CODEXHOST_BASE/data" "$CODEXHOST_BASE/launcher/bin" "$CODEXHOST_BASE/launcher/runtime" "$TMP_DIR"
+[ ! -e "$BASE/launcher" ] && [ ! -L "$BASE/launcher" ] || fail "launcher appeared during installation"
+for helper in run-cli.sh start.sh status.sh stop.sh; do
+  [ ! -e "$BASE/$helper" ] && [ ! -L "$BASE/$helper" ] ||
+    fail "helper appeared during installation: $helper"; done
 
-echo "[install] Downloading $DOWNLOAD_URL ..."
-curl -fL --progress-bar "$DOWNLOAD_URL" -o "$TMP_DIR/$ASSET"
+TMP=$(mktemp -d "$BASE/.codexhost-termux-install.XXXXXX")
+API=https://api.github.com/repos/$REPO/releases/latest
+[ "$VERSION" = latest ] || API=https://api.github.com/repos/$REPO/releases/tags/$VERSION
+curl -fsSL --proto '=https' \
+  -H 'Accept: application/vnd.github+json' \
+  -H 'X-GitHub-Api-Version: 2022-11-28' \
+  "$API" -o "$TMP/release.json" || fail "cannot read release metadata"
 
-echo "[install] Extracting $ASSET ..."
-mkdir -p "$TMP_DIR/extracted"
-tar -xzf "$TMP_DIR/$ASSET" -C "$TMP_DIR/extracted"
+INFO=$(node - "$TMP/release.json" "$VERSION" <<'NODE'
+const fs = require("fs");
+const [file, requested] = process.argv.slice(2);
+const release = JSON.parse(fs.readFileSync(file, "utf8"));
+const stable = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u;
+if (!release || release.draft !== false || release.prerelease !== false ||
+    typeof release.tag_name !== "string" || !stable.test(release.tag_name) ||
+    (requested !== "latest" && requested !== release.tag_name)) {
+  throw Error("release metadata is not the requested formal stable release");
+}
+const name = `codexhost-${release.tag_name.slice(1)}-linux-arm64.tar.gz`;
+const matches = Array.isArray(release.assets) ? release.assets.filter((asset) => asset?.name === name) : [];
+const url = `https://github.com/prataE/codexhost-termux/releases/download/${release.tag_name}/${name}`;
+if (matches.length !== 1 || matches[0].browser_download_url !== url ||
+    !/^sha256:[0-9a-f]{64}$/u.test(matches[0].digest || "")) {
+  throw Error("release asset name, URL, or sha256 digest does not match");
+}
+process.stdout.write([release.tag_name, matches[0].browser_download_url, matches[0].digest].join("\t"));
+NODE
+) || fail "invalid release metadata"
 
-# Handle both flat tarballs and single top-level directory tarballs.
-if [ -d "$TMP_DIR/extracted/app" ] && [ -x "$TMP_DIR/extracted/bin/codexhost" ]; then
-  SRC_ROOT="$TMP_DIR/extracted"
-else
-  SRC_ROOT=$(find "$TMP_DIR/extracted" -mindepth 1 -maxdepth 2 -type d -name app | head -n 1)
-  if [ -z "$SRC_ROOT" ]; then
-    echo "Error: unexpected archive layout (could not locate app/ directory)" >&2
-    exit 1
-  fi
-  SRC_ROOT=$(dirname "$SRC_ROOT")
-fi
-
-rm -rf "$RELEASE_DIR"
-mv "$SRC_ROOT" "$RELEASE_DIR"
-
-echo "[install] Applying playwright-core Android platform patch ..."
-"$NODE_BIN" "$SCRIPT_DIR/patch-playwright.mjs" "$RELEASE_DIR"
-
-echo "[install] Patching ELF interpreter on codexhost launcher binary ..."
-cp "$RELEASE_DIR/bin/codexhost" "$CODEXHOST_BASE/launcher/bin/codexhost.new"
-chmod 700 "$CODEXHOST_BASE/launcher/bin/codexhost.new"
-patchelf --set-interpreter "$GLIBC_LOADER" "$CODEXHOST_BASE/launcher/bin/codexhost.new"
-mv -f "$CODEXHOST_BASE/launcher/bin/codexhost.new" "$CODEXHOST_BASE/launcher/bin/codexhost"
-
-ln -sfn "$RELEASE_DIR/app" "$CODEXHOST_BASE/launcher/app"
-if [ -d "$RELEASE_DIR/libexec" ]; then
-  ln -sfn "$RELEASE_DIR/libexec" "$CODEXHOST_BASE/launcher/libexec"
-fi
-ln -sfn "$NODE_BIN" "$CODEXHOST_BASE/launcher/runtime/node"
-
-cat > "$CODEXHOST_BASE/launcher/runtime/termux-node" <<EOF
-#!/usr/bin/env sh
-if [ -z "\${CODEXHOST_BROWSER_EXECUTABLE:-}" ] && [ -x "$TERMUX_PREFIX/bin/chromium-browser" ]; then
-  export CODEXHOST_BROWSER_EXECUTABLE="$TERMUX_PREFIX/bin/chromium-browser"
-fi
-exec "$NODE_BIN" "\$@"
+TAB=$(printf '\t')
+IFS=$TAB read -r TAG URL DIGEST <<EOF
+$INFO
 EOF
+ASSET=${URL##*/}
+curl -fL --proto '=https' --retry 3 --retry-delay 2 "$URL" -o "$TMP/$ASSET" || fail "cannot download $ASSET"
+ACTUAL=$(sha256sum "$TMP/$ASSET" | awk '{print $1}')
+[ "$ACTUAL" = "${DIGEST#sha256:}" ] || fail "sha256 mismatch for $ASSET"
 
-cat > "$CODEXHOST_BASE/launcher/runtime/harness-node" <<EOF
-#!/usr/bin/env sh
-set -eu
-base="$CODEXHOST_BASE"
-stock_codex="\${CODEXHOST_STOCK_CODEX:-$TERMUX_PREFIX/bin/codex}"
-if [ -x "$CODEXHOST_BASE/launcher/runtime/codex" ]; then
-  stock_codex="$CODEXHOST_BASE/launcher/runtime/codex"
-fi
-for argument do
-  if [ "\$argument" = --codexhost-shared-host ]; then
-    if [ -x "\$stock_codex" ]; then
-      set -- "\$@" --stock-codex "\$stock_codex" --codex-home "\$base/data/codex"
-    else
-      set -- "\$@" --codex-home "\$base/data/codex"
-    fi
-    break
-  fi
-done
-exec "\$base/launcher/runtime/termux-node" "\$@"
-EOF
+mkdir "$TMP/extracted"
+tar -xzf "$TMP/$ASSET" -C "$TMP/extracted" || fail "cannot extract $ASSET"
+[ "$(find "$TMP/extracted" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')" -eq 1 ] ||
+  fail "archive must contain one top-level directory"
+ROOT=$(find "$TMP/extracted" -mindepth 1 -maxdepth 1)
+[ -d "$ROOT" ] && [ ! -L "$ROOT" ] || fail "invalid archive top-level entry"
+for file in bin/codexhost libexec/codexhost-shim libexec/codexhost-updater \
+  runtime/node runtime/harness-node runtime/termux-node runtime/codex; do
+  [ -f "$ROOT/$file" ] && [ -x "$ROOT/$file" ] || fail "missing executable: $file"; done
+[ -f "$ROOT/app/codexhost-distribution.json" ] || fail "missing distribution metadata"
 
-cat > "$CODEXHOST_BASE/run-cli.sh" <<EOF
-#!/usr/bin/env sh
+mkdir "$TMP/helpers"
+cat > "$TMP/helpers/run-cli.sh" <<EOF
+#!/system/bin/sh
 set -eu
 umask 077
-base="$CODEXHOST_BASE"
-data="\$base/data"
-export PREFIX="$TERMUX_PREFIX"
-export PATH="\$PREFIX/bin:/system/bin:\${PATH:-}"
+base=\$(CDPATH= cd -- "\$(dirname -- "\$0")" && pwd)
+data=\$base/data
+export PREFIX=$PREFIX_FIXED
+export PATH="\$base/device-runtime/bin:\$PREFIX/bin:/system/bin:/system/xbin"
 export HOME="\$data/home"
 export TMPDIR="\$data/tmp"
+export TMP="\$data/tmp"
 export XDG_CONFIG_HOME="\$data/config"
 export XDG_CACHE_HOME="\$data/cache"
 export XDG_DATA_HOME="\$data/xdg-data"
+export XDG_STATE_HOME="\$data/state"
+export XDG_RUNTIME_DIR="\$data/run"
 export CODEX_HOME="\$data/codex"
+export CODEXHOST_BASE="\$base"
 export CODEXHOST_DATA_DIR="\$data"
-mkdir -p "\$HOME" "\$TMPDIR" "\$XDG_CONFIG_HOME" "\$XDG_CACHE_HOME" "\$XDG_DATA_HOME" "\$CODEX_HOME"
-exec "\$PREFIX/bin/grun" --no-linker "\$base/launcher/bin/codexhost" "\$@"
+mkdir -p "\$HOME" "\$TMPDIR" "\$XDG_CONFIG_HOME" "\$XDG_CACHE_HOME" \
+  "\$XDG_DATA_HOME" "\$XDG_STATE_HOME" "\$XDG_RUNTIME_DIR" "\$CODEX_HOME"
+exec "\$base/launcher/bin/codexhost" "\$@"
 EOF
-
-cat > "$CODEXHOST_BASE/start.sh" <<EOF
-#!/usr/bin/env sh
+cat > "$TMP/helpers/start.sh" <<EOF
+#!/system/bin/sh
 set -eu
-base="$CODEXHOST_BASE"
-host="\${CODEXHOST_HOST:-$CODEXHOST_HOST}"
-port="\${CODEXHOST_PORT:-$CODEXHOST_PORT}"
-exec "\$base/run-cli.sh" web --node "\$base/launcher/runtime/harness-node" --host "\$host" --port "\$port" --background "\$@"
+base=\$(CDPATH= cd -- "\$(dirname -- "\$0")" && pwd)
+host=\${CODEXHOST_HOST:-$HOST}
+port=\${CODEXHOST_PORT:-$PORT}
+case "\$port" in ''|*[!0-9]*) exit 1 ;; esac
+[ "\$port" -ge 1 ] && [ "\$port" -le 65535 ] || exit 1
+exec "\$base/run-cli.sh" web --node "\$base/launcher/runtime/harness-node" \
+  --host "\$host" --port "\$port" --background "\$@"
 EOF
-
-cat > "$CODEXHOST_BASE/status.sh" <<EOF
-#!/usr/bin/env sh
-exec "$CODEXHOST_BASE/run-cli.sh" status "\$@"
+cat > "$TMP/helpers/status.sh" <<'EOF'
+#!/system/bin/sh
+exec "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/run-cli.sh" status "$@"
 EOF
-
-cat > "$CODEXHOST_BASE/stop.sh" <<EOF
-#!/usr/bin/env sh
-exec "$CODEXHOST_BASE/run-cli.sh" stop "\$@"
+cat > "$TMP/helpers/stop.sh" <<'EOF'
+#!/system/bin/sh
+exec "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/run-cli.sh" stop "$@"
 EOF
+chmod 700 "$TMP/helpers/"*.sh
 
-chmod 700 \
-  "$CODEXHOST_BASE/launcher/runtime/termux-node" \
-  "$CODEXHOST_BASE/launcher/runtime/harness-node" \
-  "$CODEXHOST_BASE/run-cli.sh" \
-  "$CODEXHOST_BASE/start.sh" \
-  "$CODEXHOST_BASE/status.sh" \
-  "$CODEXHOST_BASE/stop.sh"
-
-echo "[install] Installed codexhost $TAG into $CODEXHOST_BASE"
-echo "[install] Start with: $CODEXHOST_BASE/start.sh"
+for helper in run-cli.sh start.sh status.sh stop.sh; do
+  [ ! -e "$BASE/$helper" ] && [ ! -L "$BASE/$helper" ] ||
+    fail "refusing to overwrite existing helper: $BASE/$helper"; done
+mv -T -n "$ROOT" "$BASE/launcher"
+[ ! -e "$ROOT" ] || fail "launcher appeared during installation"
+for helper in run-cli.sh start.sh status.sh stop.sh; do
+  mv -T -n "$TMP/helpers/$helper" "$BASE/$helper"
+  [ ! -e "$TMP/helpers/$helper" ] ||
+    fail "refusing to overwrite existing helper: $BASE/$helper"
+done
+[ -d "$BASE/data" ] || mkdir "$BASE/data"
+[ ! -e "$MARKER" ] && [ ! -L "$MARKER" ] || fail "release marker appeared during installation"
+printf 'format=1\nversion=%s\nasset=%s\n' "$TAG" "$ASSET" > "$MARKER"
+chmod 600 "$MARKER"
+echo "[install] Installed $TAG"
+echo "[install] Start with: $BASE/start.sh"

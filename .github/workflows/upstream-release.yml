@@ -1,0 +1,91 @@
+name: Upstream Termux release
+on:
+  schedule:
+    - cron: "13 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Stable upstream tag, for example v0.32.0
+        required: false
+        type: string
+permissions:
+  contents: write
+concurrency:
+  group: upstream-release-${{ github.repository }}
+  cancel-in-progress: false
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install patchelf
+        run: sudo apt-get update && sudo apt-get install -y patchelf
+      - name: Build and publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_REPOSITORY: BytePioneer-AI/codex-host
+          REQUESTED_TAG: ${{ github.event.inputs.tag || '' }}
+        run: |
+          set -euo pipefail
+          stable='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          requested="${REQUESTED_TAG:-}"
+          if [[ -n "$requested" ]]; then
+            [[ "$requested" =~ $stable ]] || { echo "Invalid tag: $requested" >&2; exit 1; }
+            upstream="$(gh api "repos/${UPSTREAM_REPOSITORY}/releases/tags/${requested}")"
+          else
+            upstream="$(gh api "repos/${UPSTREAM_REPOSITORY}/releases/latest")"
+          fi
+          latest_tag="$(gh api "repos/${UPSTREAM_REPOSITORY}/releases/latest" --jq .tag_name)"
+          jq -e '(.tag_name | type) == "string" and .draft == false and .prerelease == false' <<<"$upstream" >/dev/null
+          tag="$(jq -er '.tag_name | strings' <<<"$upstream")"
+          [[ "$tag" =~ $stable ]] || { echo "Unstable upstream tag: $tag" >&2; exit 1; }
+          [[ -z "$requested" || "$requested" == "$tag" ]] || { echo "Requested tag mismatch" >&2; exit 1; }
+          version="${tag#v}"
+          asset="codexhost-${version}-linux-arm64.tar.gz"
+          asset_json="$(jq -cer --arg name "$asset" '[.assets[] | select(.name == $name)] |
+            if length == 1 then .[0] else error("Expected one upstream asset") end' <<<"$upstream")"
+          size="$(jq -er '.size | numbers' <<<"$asset_json")"
+          [[ "$size" -gt 0 ]] || { echo "Empty upstream asset" >&2; exit 1; }
+          digest="$(jq -er '.digest | strings' <<<"$asset_json")"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Invalid upstream digest" >&2; exit 1; }
+          releases="$(gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100")"
+          existing="$(jq -c --arg tag "$tag" '[.[][] | select(.tag_name == $tag)] |
+            if length == 0 then empty
+            elif length == 1 then .[0]
+            else error("Duplicate releases for tag " + $tag) end' <<<"$releases")"
+          if [[ -n "$existing" ]]; then
+            jq -e --arg asset "$asset" --arg digest "$digest" '
+              .draft == false and .prerelease == false and any(.assets[]; .name == $asset and .size > 0)
+              and ((.body // "") | contains($digest))' <<<"$existing" >/dev/null ||
+              { echo "Existing release is inconsistent" >&2; exit 1; }
+            echo "Release $tag is already complete"
+            exit 0
+          fi
+          stage="${RUNNER_TEMP}/codexhost-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          mkdir -p "$stage/download" "$stage/output"
+          gh release download "$tag" --repo "$UPSTREAM_REPOSITORY" --pattern "$asset" --dir "$stage/download"
+          archive="$stage/download/$asset"
+          [[ -s "$archive" ]] || { echo "Empty upstream download" >&2; exit 1; }
+          read -r actual _ < <(sha256sum "$archive")
+          [[ "$actual" == "${digest#sha256:}" ]] || { echo "Upstream digest mismatch" >&2; exit 1; }
+          notes="$stage/notes.md"
+          source="https://github.com/${UPSTREAM_REPOSITORY}/releases/tag/${tag}"
+          printf 'Upstream version: [%s](%s)\n\n' "$tag" "$source" > "$notes"
+          printf 'Original GitHub digest: `%s`\n\n## Official release notes\n\n' "$digest" >> "$notes"
+          jq -er '.body // "_No official release notes were provided._"' <<<"$upstream" >> "$notes"
+          bash scripts/build-release.sh "$archive" "$tag" "$stage/output"
+          output="$stage/output/$asset"
+          [[ -s "$output" ]] || { echo "Build produced an empty or missing asset" >&2; exit 1; }
+          gh release create "$tag" "$output" --draft --target "$GITHUB_SHA" --title "$tag" --notes-file "$notes"
+          if [[ "$tag" == "$latest_tag" ]]; then
+            gh release edit "$tag" --draft=false --latest
+          else
+            gh release edit "$tag" --draft=false --latest=false
+          fi
+          gh release view "$tag" --json tagName,isDraft,isPrerelease,assets |
+            jq -e --arg tag "$tag" --arg asset "$asset" '.tagName == $tag and .isDraft == false
+              and .isPrerelease == false and any(.assets[]; .name == $asset and .size > 0)' >/dev/null

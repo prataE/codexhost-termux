@@ -1,73 +1,24 @@
 # codexhost-termux
 
-Lightweight Termux installer, runtime wrappers, and hot-patches for running upstream [BytePioneer-AI/codex-host](https://github.com/BytePioneer-AI/codex-host) (`linux-arm64` release) on Android Termux.
+Run CodexHost on Android ARM64 with Termux Node and the Termux glibc loader. Every six hours, GitHub Actions checks the latest stable release from [BytePioneer-AI/codex-host](https://github.com/BytePioneer-AI/codex-host/releases). It verifies the official archive digest, adapts it for Termux, and publishes the same version to [this repository's Releases](https://github.com/prataE/codexhost-termux/releases). The native launcher, shim and updater come from the upstream binary release.
 
-Instead of maintaining a heavy full-source fork against fast-moving upstream releases, this repository keeps only the minimal Termux adaptation layer:
+## Install and start
 
-1. **Release installer & upgrader (`scripts/install.sh`)**: Downloads an official `codexhost-<ver>-linux-arm64.tar.gz` release, patches the ELF dynamic linker via `patchelf` to Termux's glibc loader (`ld-linux-aarch64.so.1`), applies minimal Termux hot-patches, and wires up `launcher/` symlinks and wrapper scripts.
-2. **Playwright Android platform patch (`scripts/patch-playwright.mjs`)**: Idempotently patches `playwright-core/lib/coreBundle.js` so cache and daemon session directory lookups recognize Termux Node's `process.platform === "android"` alongside `"linux"`.
-3. **Runtime wrappers**:
-   - `run-cli.sh`: Launches `codexhost` through Termux `grun --no-linker` with isolated XDG / `CODEX_HOME` / `CODEXHOST_DATA_DIR` paths.
-   - `launcher/runtime/termux-node`: Runs Termux's native `node` and exports `CODEXHOST_BROWSER_EXECUTABLE` when Termux Chromium is installed.
-   - `launcher/runtime/harness-node`: Injects `--stock-codex` and `--codex-home` when launching `--codexhost-shared-host`.
-   - `start.sh` / `stop.sh` / `status.sh`: Convenience lifecycle helpers.
+From a checkout of this repository in Termux:
 
-## Prerequisites (Termux)
-
-Install the required packages in Termux:
-
-```bash
-pkg update
-pkg install -y glibc-repo
-pkg install -y glibc-runner patchelf nodejs curl tar
-# Optional: Chromium for browser tooling
-pkg install -y x11-repo && pkg install -y chromium
+```sh
+pkg install glibc-repo
+pkg install glibc-runner nodejs curl tar coreutils findutils
+sh scripts/install.sh
+base="${CODEXHOST_BASE:-$HOME/.codexhost-termux}"
+"$base/start.sh"
+"$base/status.sh"
 ```
 
-Verify the glibc loader exists:
+The installer uses the standard Termux prefix, verifies the GitHub asset SHA-256 and installs into `$base/launcher`. By default the Web service listens on `127.0.0.1:4497`. Set `CODEXHOST_BASE`, `CODEXHOST_HOST` or `CODEXHOST_PORT` to override these defaults. Use `CODEXHOST_VERSION=vX.Y.Z` to bootstrap a specific published version. Chromium is optional for browser tools.
 
-```bash
-ls -l "$PREFIX/glibc/lib/ld-linux-aarch64.so.1"
-```
+## Update
 
-## Quick Start
+Use the update control in CodexHost, or run `"$base/run-cli.sh" update`. Both use the Termux release channel. The updater replaces `launcher/`, then restarts the services. Account data and device-specific scripts belong in the sibling directories `data/` and `device-runtime/`.
 
-Install the latest upstream release into `$HOME/.codexhost-termux` (override with `CODEXHOST_BASE` if deploying under `/data/adb/...` or another path):
-
-```bash
-./scripts/install.sh
-```
-
-Or pin a specific upstream version:
-
-```bash
-CODEXHOST_VERSION=v0.31.0 ./scripts/install.sh
-```
-
-Start / check / stop the background Web service:
-
-```bash
-"$HOME/.codexhost-termux/start.sh"
-"$HOME/.codexhost-termux/status.sh"
-"$HOME/.codexhost-termux/stop.sh"
-```
-
-## Configuration Environment Variables
-
-| Variable | Default | Description |
-| --- | --- | --- |
-| `CODEXHOST_BASE` | `$HOME/.codexhost-termux` | Installation root directory (`data/`, `launcher/`, `v<ver>/`) |
-| `CODEXHOST_VERSION` | `latest` | Upstream release tag (e.g. `v0.31.0`) |
-| `CODEXHOST_REPO` | `BytePioneer-AI/codex-host` | Upstream GitHub repo for downloading release tarballs |
-| `TERMUX_PREFIX` | `${PREFIX:-/data/data/com.termux/files/usr}` | Termux `$PREFIX` path |
-| `CODEXHOST_HOST` | `127.0.0.1` | Bind host for `start.sh` |
-| `CODEXHOST_PORT` | `4497` | Bind port for `start.sh` |
-| `CODEXHOST_BROWSER_EXECUTABLE` | `$TERMUX_PREFIX/bin/chromium-browser` (if present) | Browser binary path passed to Node |
-| `CODEXHOST_STOCK_CODEX` | `$TERMUX_PREFIX/bin/codex` (if present) | Optional custom `codex` CLI wrapper/binary path |
-
-## Known Upstream Issue (Battery / Idle CPU on Linux/Android)
-
-Upstream `codexhost` (`crates/platform/src/process_supervision.rs`) currently runs a full `/proc` scan every 100 ms in both `host serve` and `web-service serve` on Linux (only macOS was optimized in commit `fcca4844`). On Android devices with 1,000+ processes, this causes significant idle CPU and battery drain while running in the background.
-
-- General Linux/Android supervision fixes are tracked and submitted upstream via [`prataE/codex-host`](https://github.com/prataE/codex-host).
-- Until upstream merges the Linux supervision fix, stop the service via `stop.sh` when not in use, or drop a patched `linux-arm64` `codexhost` binary into `$CODEXHOST_BASE/launcher/bin/codexhost` and re-run `patchelf`.
+When migrating from the original installer, stage a fresh install in a separate base first. Stop the old services, back up the old launcher and helpers, and copy custom `codex`, `harness-node` and `termux-node` scripts from the old `launcher/runtime/` to `device-runtime/`. Move the staged launcher and four shell helpers into the original base and run `start.sh` there. Keep the original `data/` and the old installation for rollback.
