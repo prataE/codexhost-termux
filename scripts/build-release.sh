@@ -30,6 +30,7 @@ node "$scripts/patch-update-channel.mjs" "$root"
 for entry in node harness-node termux-node codex; do
   install -m 755 "$scripts/runtime-entry.sh" "$root/runtime/$entry"
 done
+install -m 755 "$scripts/update-codex.sh" "$root/runtime/update-codex.sh"
 mkdir -p "$out"
 tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
   -C "$stage" -czf "$stage/result.tar.gz" "$name"
