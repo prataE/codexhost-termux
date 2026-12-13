@@ -7,21 +7,20 @@ const channel = "prataE/codexhost-termux";
 const notesPrefix = String.raw`github\.com\/BytePioneer-AI\/codex-host\/releases\/tag\/`;
 const channelNotes = notesPrefix.replace(upstream.replace("/", "\\/"), channel.replace("/", "\\/"));
 
-// The official esbuild output keeps these function headers across both baseline releases.
-// Match the initialization inside the named update function, leaving other Android callers alone.
+// v0.44+ minifies function and local names. Identify the update sites by the
+// adjacent option reads, not by their generated identifiers. Never patch all
+// platform checks: unrelated code (notably npm) needs the real Android platform.
 function updatePlatform(source, name) {
-  const header = "function " + name + "(options) {";
-  const platform = "  const platform = options.platform ?? process.platform;";
-  const environment = "  const environment = options.environment ?? process.env;\n";
-  const start = source.indexOf(header);
-  if (start < 0 || start !== source.lastIndexOf(header)) throw Error("Missing unique " + name);
-  const body = start + header.length + 1;
-  const at = source.startsWith(environment, body) ? body + environment.length : body;
-  if (!source.startsWith(platform, at)) throw Error("Unexpected platform initialization in " + name);
-  return source.slice(0, at) + [
-    "  const nativePlatform = options.platform ?? process.platform;",
-    '  const platform = nativePlatform === "android" && (options.architecture ?? process.arch) === "arm64" ? "linux" : nativePlatform;',
-  ].join("\n") + source.slice(at + platform.length);
+  const next = String.raw`(?:,\s*|;\s*const\s+)[\w$]+\s*=\s*\1\.`;
+  const suffix = name === "resolveInstalledUpdateContext"
+    ? next + String.raw`architecture\s*\?\?\s*process\.arch;\s*if\s*\(![\w$]+\.isAbsolute\(\1\.hostRuntimePath\)`
+    : next + String.raw`manager\s*\?\?\s*[\w$]+\(\{\s*platform(?::\s*[\w$]+)?\s*\}\)` + next + "npmRelease\\b";
+  const pattern = new RegExp(String.raw`([\w$]+)\.platform\s*\?\?\s*process\.platform(?=${suffix})`, "g");
+  const matches = [...source.matchAll(pattern)];
+  if (matches.length !== 1) throw Error("Missing unique " + name);
+  const [{ index, 0: platform, 1: options }] = matches;
+  const normalize = '((p, o) => p === "android" && (o.architecture ?? process.arch) === "arm64" ? "linux" : p)';
+  return source.slice(0, index) + normalize + "(" + platform + ", " + options + ")" + source.slice(index + platform.length);
 }
 
 function once(source, original, replacement) {
