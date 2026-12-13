@@ -1,0 +1,76 @@
+name: Verify Termux repair (no publish)
+on:
+  push:
+    branches: [dot-verify-termux-updates]
+permissions:
+  contents: read
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        tag: [v0.43.0, v0.44.0, v0.44.2]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install patchelf
+        run: sudo apt-get update && sudo apt-get install -y patchelf
+      - name: Build and verify (no publish)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_REPOSITORY: BytePioneer-AI/codex-host
+          REQUESTED_TAG: ${{ matrix.tag }}
+        run: |
+          set -euo pipefail
+          stable='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          requested="${REQUESTED_TAG:-}"
+          if [[ -n "$requested" ]]; then
+            [[ "$requested" =~ $stable ]] || { echo "Invalid tag: $requested" >&2; exit 1; }
+            upstream="$(gh api "repos/${UPSTREAM_REPOSITORY}/releases/tags/${requested}")"
+          else
+            upstream="$(gh api "repos/${UPSTREAM_REPOSITORY}/releases/latest")"
+          fi
+          jq -e '(.tag_name | type) == "string" and .draft == false and .prerelease == false' <<<"$upstream" >/dev/null
+          tag="$(jq -er '.tag_name | strings' <<<"$upstream")"
+          [[ "$tag" =~ $stable ]] || { echo "Unstable upstream tag: $tag" >&2; exit 1; }
+          [[ -z "$requested" || "$requested" == "$tag" ]] || { echo "Requested tag mismatch" >&2; exit 1; }
+          version="${tag#v}"
+          asset="codexhost-${version}-linux-arm64.tar.gz"
+          asset_json="$(jq -cer --arg name "$asset" '[.assets[] | select(.name == $name)] |
+            if length == 1 then .[0] else error("Expected one upstream asset") end' <<<"$upstream")"
+          size="$(jq -er '.size | numbers' <<<"$asset_json")"
+          [[ "$size" -gt 0 ]] || { echo "Empty upstream asset" >&2; exit 1; }
+          digest="$(jq -er '.digest | strings' <<<"$asset_json")"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Invalid upstream digest" >&2; exit 1; }
+          stage="${RUNNER_TEMP}/codexhost-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          mkdir -p "$stage/download" "$stage/output"
+          gh release download "$tag" --repo "$UPSTREAM_REPOSITORY" --pattern "$asset" --dir "$stage/download"
+          archive="$stage/download/$asset"
+          [[ -s "$archive" ]] || { echo "Empty upstream download" >&2; exit 1; }
+          read -r actual _ < <(sha256sum "$archive")
+          [[ "$actual" == "${digest#sha256:}" ]] || { echo "Upstream digest mismatch" >&2; exit 1; }
+          bash scripts/build-release.sh "$archive" "$tag" "$stage/output"
+          output="$stage/output/$asset"
+          [[ -s "$output" ]] || { echo "Build produced an empty or missing asset" >&2; exit 1; }
+          tar -tzf "$output" > "$stage/output-files"
+          grep -Fx "codexhost-${version}-linux-arm64/app/console-server.mjs" "$stage/output-files"
+          grep -Fx "codexhost-${version}-linux-arm64/runtime/update-codex.sh" "$stage/output-files"
+          tar -xzf "$output" -C "$stage/output" "codexhost-${version}-linux-arm64/app/console-server.mjs" "codexhost-${version}-linux-arm64/app/host-runtime.mjs" "codexhost-${version}-linux-arm64/bin/codexhost"
+          for bundle in console-server.mjs host-runtime.mjs; do
+            file="$stage/output/codexhost-${version}-linux-arm64/app/$bundle"
+            node --check "$file"
+            grep -qF 'https://api.github.com/repos/prataE/codexhost-termux/releases/latest' "$file"
+            grep -qF 'https://github.com/prataE/codexhost-termux/releases/download/' "$file"
+            if grep -qF 'https://api.github.com/repos/BytePioneer-AI/codex-host/releases/latest' "$file"; then
+              echo "Unexpected upstream updater channel in $bundle" >&2
+              exit 1
+            fi
+          done
+          readelf -l "$stage/output/codexhost-${version}-linux-arm64/bin/codexhost" > "$stage/elf"
+          grep -F '/data/data/com.termux/files/usr/glibc/lib/ld-linux-aarch64.so.1' "$stage/elf"
+          sha256sum "$output"
+          echo "Verified build for $tag without publishing."
