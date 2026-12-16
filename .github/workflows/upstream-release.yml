@@ -80,7 +80,15 @@ jobs:
           bash scripts/build-release.sh "$archive" "$tag" "$stage/output"
           output="$stage/output/$asset"
           [[ -s "$output" ]] || { echo "Build produced an empty or missing asset" >&2; exit 1; }
-          gh release create "$tag" "$output" --draft --target "$GITHUB_SHA" --title "$tag" --notes-file "$notes"
+          manifest="$stage/release-manifest.json"
+          jq -e --arg asset "$asset" --arg version "$version" \
+            --arg sha "$(sha256sum "$output" | cut -d' ' -f1)" \
+            --argjson size "$(stat -c%s "$output")" '
+            {schemaVersion: 1, tagName: .tag_name, version: $version,
+             name: (.name // .tag_name), body: (.body // ""), publishedAt: .published_at,
+             prerelease: false, assets: [{name: $asset, size: $size, sha256: $sha}]}
+          ' <<<"$upstream" > "$manifest"
+          gh release create "$tag" "$output" "$manifest" --draft --target "$GITHUB_SHA" --title "$tag" --notes-file "$notes"
           if [[ "$tag" == "$latest_tag" ]]; then
             gh release edit "$tag" --draft=false --latest
           else

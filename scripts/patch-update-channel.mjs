@@ -14,7 +14,7 @@ function updatePlatform(source, name) {
   const next = String.raw`(?:,\s*|;\s*const\s+)[\w$]+\s*=\s*\1\.`;
   const suffix = name === "resolveInstalledUpdateContext"
     ? next + String.raw`architecture\s*\?\?\s*process\.arch;\s*if\s*\(![\w$]+\.isAbsolute\(\1\.hostRuntimePath\)`
-    : next + String.raw`manager\s*\?\?\s*[\w$]+\(\{\s*platform(?::\s*[\w$]+)?\s*\}\)` + next + "npmRelease\\b";
+    : next + String.raw`manager\s*\?\?\s*[\w$]+\(\{\s*platform(?::\s*[\w$]+)?(?:\s*,\s*(?:environment(?::\s*[\w$]+)?|\.\.\.\1\.environment\?\{environment:\1\.environment\}:\{\}))?\s*\}\)` + next + "npmRelease\\b";
   const pattern = new RegExp(String.raw`([\w$]+)\.platform\s*\?\?\s*process\.platform(?=${suffix})`, "g");
   const matches = [...source.matchAll(pattern)];
   if (matches.length !== 1) throw Error("Missing unique " + name);
@@ -56,7 +56,30 @@ for (const file of bundles(app)) {
     } else {
       source = updatePlatform(source, "createConsoleUpdates");
     }
-    for (const url of endpoints) source = once(source, url, url.replace(upstream, channel));
+    if (source.includes(".githubRepo??")) {
+      // Manifest builds declare GitHub and CNB defaults together. The upstream
+      // mirror serves unpatched binaries, so disable its automatic selection.
+      const defaults = [...source.matchAll(/([\w$]+)="BytePioneer-AI\/codex-host",([\w$]+)="BytePioneer-AI\/codex-host"/g)];
+      if (defaults.length !== 1) throw Error("Missing unique release repositories in " + name);
+      const [[pair, github, cnb]] = defaults;
+      if (!source.includes(".githubRepo??" + github + ",") ||
+          !source.includes("https://github.com/${" + github + "}/releases/download/")) {
+        throw Error("Unexpected GitHub update source in " + name);
+      }
+      source = once(source, pair, pair.replace(upstream, channel));
+      const mirror = "===" + github + "?" + cnb + ":null";
+      if (!source.includes(mirror)) throw Error("Missing mirror selection in " + name);
+      source = source.replace(/[\w$]+===[\w$]+\?[\w$]+:null/g,
+        expression => expression.endsWith(mirror) ? "null" : expression);
+      const choice = /\.cnbMirror!==void 0\?!0:[\w$]+===[\w$]+/g;
+      const choices = [...source.matchAll(choice)];
+      if (choices.length !== 1 || !choices[0][0].endsWith("===" + github)) {
+        throw Error("Unexpected update discovery in " + name);
+      }
+      source = source.replace(choice, ".cnbMirror!==void 0?!0:!1");
+    } else {
+      for (const url of endpoints) source = once(source, url, url.replace(upstream, channel));
+    }
   }
   if (source.includes(notesPrefix)) {
     source = source.replaceAll(notesPrefix, channelNotes);
