@@ -13,18 +13,30 @@ const channelNotes = notesPrefix.replace(upstream.replace("/", "\\/"), channel.r
 // platform checks: unrelated code (notably npm) needs the real Android platform.
 const pending = new Set(["createHostUpdateCoordinator", "resolveInstalledUpdateContext",
   "createConsoleUpdates", "host repositories", "console repositories"]);
+let splitContext = false;
+let contextHelpers = 0;
+const normalize = '((p, o) => p === "android" && (o.architecture ?? process.arch) === "arm64" ? "linux" : p)';
+
+// v0.62.2 also reads the original platform when validating the installed target.
+function updateContextHelper(source) {
+  const pattern = /([\w$]+)\s*=\s*(([\w$]+)\.platform\s*\?\?\s*process\.platform)(?=,\s*[\w$]+\s*=\s*\3\.architecture\s*\?\?\s*process\.arch;\s*if\s*\(![\w$]+\(\3\.hostRuntimePath,\s*\1\)\)\s*throw new Error\("Host Runtime path must be absolute"\))/g;
+  return source.replace(pattern, (_, variable, platform, options) => {
+    if (++contextHelpers > 1) throw Error("Duplicate installed update context helper");
+    return variable + "=" + normalize + "(" + platform + ", " + options + ")";
+  });
+}
 
 function updatePlatform(source, name) {
   const next = String.raw`(?:,\s*|;\s*const\s+)[\w$]+\s*=\s*\1\.`;
   const suffix = name === "resolveInstalledUpdateContext"
-    ? next + String.raw`architecture\s*\?\?\s*process\.arch;\s*if\s*\(![\w$]+\.isAbsolute\(\1\.hostRuntimePath\)`
+    ? "(" + next + String.raw`architecture\s*\?\?\s*process\.arch)?;\s*if\s*\(![\w$]+\.isAbsolute\(\1\.hostRuntimePath\)`
     : next + String.raw`manager\s*\?\?\s*[\w$]+\(\{\s*platform(?::\s*[\w$]+)?(?:\s*,\s*(?:environment(?::\s*[\w$]+)?|\.\.\.\1\.environment\?\{environment:\1\.environment\}:\{\}))?\s*\}\)` + next + "npmRelease\\b";
   const pattern = new RegExp(String.raw`([\w$]+)\.platform\s*\?\?\s*process\.platform(?=${suffix})`, "g");
   const matches = [...source.matchAll(pattern)];
   if (!matches.length) return source;
   if (matches.length !== 1 || !pending.delete(name)) throw Error("Duplicate " + name);
   const [{ index, 0: platform, 1: options }] = matches;
-  const normalize = '((p, o) => p === "android" && (o.architecture ?? process.arch) === "arm64" ? "linux" : p)';
+  if (name === "resolveInstalledUpdateContext") splitContext = !matches[0][2];
   return source.slice(0, index) + normalize + "(" + platform + ", " + options + ")" + source.slice(index + platform.length);
 }
 
@@ -59,6 +71,7 @@ for (const file of bundles(app)) {
       endpoints.push("https://api.github.com/repos/" + upstream + "/releases/tags/");
       source = updatePlatform(source, "createHostUpdateCoordinator");
       source = updatePlatform(source, "resolveInstalledUpdateContext");
+      source = updateContextHelper(source);
     } else {
       source = updatePlatform(source, "createConsoleUpdates");
     }
@@ -123,5 +136,6 @@ for (const file of bundles(app)) {
   }
 }
 if (pending.size) throw Error("Missing update sites: " + [...pending].join(", "));
+if (contextHelpers !== Number(splitContext)) throw Error("Unexpected installed update context helper count: " + contextHelpers);
 if (required.size) throw Error("Missing release URL checks in " + [...required].join(", "));
 console.log("Applied Termux update channel to " + changed + " bundles.");

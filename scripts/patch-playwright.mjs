@@ -24,7 +24,7 @@ const original = fs.readFileSync(bundlePath, "utf8");
 const patterns = [
   {
     name: "defaultCacheDirectory",
-    from: /(defaultCacheDirectory\d*\s*=\s*\(\(\)\s*=>\s*\{\r?\n\s*)if \(process\.platform === "linux"\)/g,
+    from: /((?:defaultCacheDirectory\d*\s*=\s*\(\(\)\s*=>|function computeDefaultCacheDirectory\d*\(\))\s*\{\r?\n\s*)if \(process\.platform === "linux"\)/g,
     to: '$1if (process.platform === "linux" || process.platform === "android")',
   },
   {
